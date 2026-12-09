@@ -869,3 +869,1143 @@ BEGIN
         THROW 50040, N'Reviews can only be submitted for completed assignments.', 1;
 END;
 GO
+
+/* ============================================================================
+   SECTION 5 - VIEWS
+   Aggregates are pre-computed in derived tables before joining so that the
+   one-to-many joins never multiply (fan-out) the totals.
+   ============================================================================ */
+
+-- ---------------------------------------------------------------------------
+-- VIEW 1: vw_FreelancerProjectSummary
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER VIEW dbo.vw_FreelancerProjectSummary
+AS
+SELECT  f.FreelancerID,
+        f.UserID,
+        f.FirstName + N' ' + f.LastName                  AS FreelancerName,
+        f.FirstName,
+        f.LastName,
+        f.ProfessionalTitle,
+        f.Bio,
+        f.Country,
+        f.HourlyRate,
+        f.ExperienceYears,
+        f.AvailabilityStatus,
+        f.IsVerified,
+        f.PortfolioURL,
+        f.AvatarURL,
+        u.Email,
+        u.AccountStatus,
+        u.CreatedAt                                      AS MemberSince,
+        ISNULL(pr.TotalProposals, 0)                     AS TotalProposals,
+        ISNULL(pr.AcceptedProposals, 0)                  AS AcceptedProposals,
+        ISNULL(asg.ActiveProjects, 0)                    AS ActiveProjects,
+        ISNULL(asg.CompletedProjects, 0)                 AS CompletedProjects,
+        ISNULL(asg.TotalContractValue, 0)                AS TotalContractValue,
+        ISNULL(pay.GrossEarnings, 0)                     AS GrossEarnings,
+        ISNULL(pay.PlatformFees, 0)                      AS PlatformFees,
+        ISNULL(pay.NetEarnings, 0)                       AS NetEarnings,
+        dbo.fn_GetFreelancerAvgRating(f.FreelancerID)    AS AvgRating,
+        ISNULL(rv.ReviewCount, 0)                        AS ReviewCount,
+        ISNULL(sk.SkillCount, 0)                         AS SkillCount,
+        sk.SkillList,
+        ISNULL(sv.ActiveServices, 0)                     AS ActiveServices
+FROM dbo.Freelancer f
+JOIN dbo.PlatformUser u ON u.UserID = f.UserID
+LEFT JOIN (SELECT FreelancerID,
+                  COUNT(*) AS TotalProposals,
+                  SUM(CASE WHEN ProposalStatus = N'Accepted' THEN 1 ELSE 0 END) AS AcceptedProposals
+           FROM dbo.Proposal GROUP BY FreelancerID) pr ON pr.FreelancerID = f.FreelancerID
+LEFT JOIN (SELECT p.FreelancerID,
+                  SUM(CASE WHEN a.AssignmentStatus = N'Active'    THEN 1 ELSE 0 END) AS ActiveProjects,
+                  SUM(CASE WHEN a.AssignmentStatus = N'Completed' THEN 1 ELSE 0 END) AS CompletedProjects,
+                  SUM(CASE WHEN a.AssignmentStatus <> N'Terminated' THEN a.AgreedAmount ELSE 0 END) AS TotalContractValue
+           FROM dbo.ProjectAssignment a JOIN dbo.Proposal p ON p.ProposalID = a.ProposalID
+           GROUP BY p.FreelancerID) asg ON asg.FreelancerID = f.FreelancerID
+LEFT JOIN (SELECT p.FreelancerID,
+                  SUM(py.Amount)           AS GrossEarnings,
+                  SUM(py.PlatformFee)      AS PlatformFees,
+                  SUM(py.FreelancerPayout) AS NetEarnings
+           FROM dbo.Payment py
+           JOIN dbo.ProjectAssignment a ON a.AssignmentID = py.AssignmentID
+           JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+           WHERE py.PaymentStatus = N'Completed'
+           GROUP BY p.FreelancerID) pay ON pay.FreelancerID = f.FreelancerID
+LEFT JOIN (SELECT p.FreelancerID, COUNT(*) AS ReviewCount
+           FROM dbo.Review r
+           JOIN dbo.ProjectAssignment a ON a.AssignmentID = r.AssignmentID
+           JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+           WHERE r.ReviewerRole = N'Client'
+           GROUP BY p.FreelancerID) rv ON rv.FreelancerID = f.FreelancerID
+LEFT JOIN (SELECT fs.FreelancerID,
+                  COUNT(*) AS SkillCount,
+                  STRING_AGG(s.SkillName, N', ') WITHIN GROUP (
+                      ORDER BY CASE fs.ProficiencyLevel WHEN N'Expert' THEN 1 WHEN N'Advanced' THEN 2
+                                                         WHEN N'Intermediate' THEN 3 ELSE 4 END, s.SkillName) AS SkillList
+           FROM dbo.FreelancerSkill fs JOIN dbo.AISkill s ON s.SkillID = fs.SkillID
+           GROUP BY fs.FreelancerID) sk ON sk.FreelancerID = f.FreelancerID
+LEFT JOIN (SELECT FreelancerID, COUNT(*) AS ActiveServices
+           FROM dbo.AIService WHERE IsActive = 1 GROUP BY FreelancerID) sv ON sv.FreelancerID = f.FreelancerID;
+GO
+
+-- ---------------------------------------------------------------------------
+-- VIEW 2: vw_ClientProjectSummary
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER VIEW dbo.vw_ClientProjectSummary
+AS
+SELECT  c.ClientID,
+        c.UserID,
+        c.DisplayName                                AS ClientName,
+        c.ClientType,
+        c.ContactPerson,
+        c.Industry,
+        c.Country,
+        c.CompanySize,
+        c.Website,
+        c.AvatarURL,
+        c.Description,
+        u.Email,
+        u.AccountStatus,
+        u.CreatedAt                                  AS MemberSince,
+        ISNULL(pj.TotalProjects, 0)                  AS TotalProjects,
+        ISNULL(pj.OpenProjects, 0)                   AS OpenProjects,
+        ISNULL(pj.InProgressProjects, 0)             AS InProgressProjects,
+        ISNULL(pj.CompletedProjects, 0)              AS CompletedProjects,
+        ISNULL(pj.CancelledProjects, 0)              AS CancelledProjects,
+        ISNULL(pj.TotalBudgetPosted, 0)              AS TotalBudgetPosted,
+        ISNULL(pay.TotalSpent, 0)                    AS TotalSpent,
+        ISNULL(pay.FeesPaid, 0)                      AS PlatformFeesGenerated,
+        ISNULL(bal.OutstandingBalance, 0)            AS OutstandingBalance,
+        dbo.fn_GetClientAvgRating(c.ClientID)        AS AvgRatingReceived
+FROM dbo.Client c
+JOIN dbo.PlatformUser u ON u.UserID = c.UserID
+LEFT JOIN (SELECT ClientID,
+                  COUNT(*) AS TotalProjects,
+                  SUM(CASE WHEN ProjectStatus = N'Open'        THEN 1 ELSE 0 END) AS OpenProjects,
+                  SUM(CASE WHEN ProjectStatus = N'In Progress' THEN 1 ELSE 0 END) AS InProgressProjects,
+                  SUM(CASE WHEN ProjectStatus = N'Completed'   THEN 1 ELSE 0 END) AS CompletedProjects,
+                  SUM(CASE WHEN ProjectStatus = N'Cancelled'   THEN 1 ELSE 0 END) AS CancelledProjects,
+                  SUM(BudgetMax) AS TotalBudgetPosted
+           FROM dbo.Project GROUP BY ClientID) pj ON pj.ClientID = c.ClientID
+LEFT JOIN (SELECT prj.ClientID, SUM(py.Amount) AS TotalSpent, SUM(py.PlatformFee) AS FeesPaid
+           FROM dbo.Payment py
+           JOIN dbo.ProjectAssignment a ON a.AssignmentID = py.AssignmentID
+           JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+           JOIN dbo.Project prj         ON prj.ProjectID = p.ProjectID
+           WHERE py.PaymentStatus = N'Completed'
+           GROUP BY prj.ClientID) pay ON pay.ClientID = c.ClientID
+LEFT JOIN (SELECT prj.ClientID, SUM(a.OutstandingAmount) AS OutstandingBalance
+           FROM dbo.ProjectAssignment a
+           JOIN dbo.Proposal p  ON p.ProposalID = a.ProposalID
+           JOIN dbo.Project prj ON prj.ProjectID = p.ProjectID
+           WHERE a.AssignmentStatus <> N'Terminated'
+           GROUP BY prj.ClientID) bal ON bal.ClientID = c.ClientID;
+GO
+
+-- ---------------------------------------------------------------------------
+-- VIEW 3: vw_ProjectPaymentSummary  (one row per assignment)
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER VIEW dbo.vw_ProjectPaymentSummary
+AS
+SELECT  pj.ProjectID,
+        pj.Title                                  AS ProjectTitle,
+        pj.ProjectStatus,
+        cat.CategoryID,
+        cat.CategoryName,
+        c.ClientID,
+        c.DisplayName                             AS ClientName,
+        f.FreelancerID,
+        f.FirstName + N' ' + f.LastName           AS FreelancerName,
+        a.AssignmentID,
+        a.ProposalID,
+        a.AssignmentStatus,
+        a.StartDate,
+        a.DueDate,
+        a.CompletedDate,
+        a.ProgressPercent,
+        a.AgreedAmount,
+        a.AmountPaid,
+        a.OutstandingAmount,
+        a.PaymentStatus,
+        ISNULL(py.TotalFees, 0)                   AS TotalPlatformFees,
+        ISNULL(py.FreelancerNet, 0)               AS FreelancerNetReceived,
+        ISNULL(py.PaymentCount, 0)                AS CompletedPayments,
+        py.LastPaymentDate
+FROM dbo.ProjectAssignment a
+JOIN dbo.Proposal p      ON p.ProposalID   = a.ProposalID
+JOIN dbo.Project pj      ON pj.ProjectID   = p.ProjectID
+JOIN dbo.Client c        ON c.ClientID     = pj.ClientID
+JOIN dbo.Freelancer f    ON f.FreelancerID = p.FreelancerID
+JOIN dbo.AICategory cat  ON cat.CategoryID = pj.CategoryID
+LEFT JOIN (SELECT AssignmentID,
+                  SUM(PlatformFee)      AS TotalFees,
+                  SUM(FreelancerPayout) AS FreelancerNet,
+                  COUNT(*)              AS PaymentCount,
+                  MAX(PaymentDate)      AS LastPaymentDate
+           FROM dbo.Payment
+           WHERE PaymentStatus = N'Completed'
+           GROUP BY AssignmentID) py ON py.AssignmentID = a.AssignmentID;
+GO
+
+-- ---------------------------------------------------------------------------
+-- VIEW 4: vw_AIServiceCatalog  (AI service report / marketplace listing)
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER VIEW dbo.vw_AIServiceCatalog
+AS
+SELECT  s.ServiceID,
+        s.ServiceTitle,
+        s.Description,
+        s.PricingModel,
+        s.BasePrice,
+        s.DeliveryDays,
+        s.IsActive,
+        s.CreatedAt,
+        cat.CategoryID,
+        cat.CategoryName,
+        cat.IconKey,
+        f.FreelancerID,
+        f.FirstName + N' ' + f.LastName              AS FreelancerName,
+        f.ProfessionalTitle,
+        f.Country,
+        f.IsVerified,
+        f.AvatarURL                                  AS FreelancerAvatarURL,
+        u.AccountStatus,
+        dbo.fn_GetFreelancerAvgRating(f.FreelancerID) AS FreelancerRating,
+        (SELECT COUNT(*) FROM dbo.Review r
+         JOIN dbo.ProjectAssignment a ON a.AssignmentID = r.AssignmentID
+         JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+         WHERE p.FreelancerID = f.FreelancerID AND r.ReviewerRole = N'Client') AS FreelancerReviewCount
+FROM dbo.AIService s
+JOIN dbo.AICategory cat  ON cat.CategoryID = s.CategoryID
+JOIN dbo.Freelancer f    ON f.FreelancerID = s.FreelancerID
+JOIN dbo.PlatformUser u  ON u.UserID = f.UserID;
+GO
+
+-- ---------------------------------------------------------------------------
+-- VIEW 5: vw_ProjectBoard  (AI project report / job board listing)
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER VIEW dbo.vw_ProjectBoard
+AS
+SELECT  pj.ProjectID,
+        pj.Title,
+        pj.Description,
+        pj.BudgetType,
+        pj.BudgetMin,
+        pj.BudgetMax,
+        pj.ExperienceLevel,
+        pj.Deadline,
+        pj.ProjectStatus,
+        pj.PostedAt,
+        pj.CompletedAt,
+        cat.CategoryID,
+        cat.CategoryName,
+        cat.IconKey,
+        c.ClientID,
+        c.DisplayName                    AS ClientName,
+        c.ClientType,
+        c.Country                        AS ClientCountry,
+        c.AvatarURL                      AS ClientAvatarURL,
+        ISNULL(pr.ProposalCount, 0)      AS ProposalCount,
+        pr.AvgBid,
+        sk.RequiredSkills,
+        sk.SkillIDs,
+        ISNULL(rq.RequirementCount, 0)   AS RequirementCount,
+        asg.AssignmentID,
+        asg.FreelancerID                 AS AssignedFreelancerID,
+        asg.FreelancerName               AS AssignedFreelancerName
+FROM dbo.Project pj
+JOIN dbo.AICategory cat ON cat.CategoryID = pj.CategoryID
+JOIN dbo.Client c       ON c.ClientID = pj.ClientID
+LEFT JOIN (SELECT ProjectID, COUNT(*) AS ProposalCount, CAST(AVG(BidAmount) AS DECIMAL(12,2)) AS AvgBid
+           FROM dbo.Proposal WHERE ProposalStatus <> N'Withdrawn' GROUP BY ProjectID) pr ON pr.ProjectID = pj.ProjectID
+LEFT JOIN (SELECT ps.ProjectID,
+                  STRING_AGG(s.SkillName, N', ') WITHIN GROUP (ORDER BY ps.ImportanceLevel DESC, s.SkillName) AS RequiredSkills,
+                  STRING_AGG(CAST(s.SkillID AS NVARCHAR(10)), N',') AS SkillIDs
+           FROM dbo.ProjectSkill ps JOIN dbo.AISkill s ON s.SkillID = ps.SkillID
+           GROUP BY ps.ProjectID) sk ON sk.ProjectID = pj.ProjectID
+LEFT JOIN (SELECT ProjectID, COUNT(*) AS RequirementCount
+           FROM dbo.ProjectRequirement GROUP BY ProjectID) rq ON rq.ProjectID = pj.ProjectID
+LEFT JOIN (SELECT p.ProjectID, a.AssignmentID, p.FreelancerID, f.FirstName + N' ' + f.LastName AS FreelancerName
+           FROM dbo.ProjectAssignment a
+           JOIN dbo.Proposal p   ON p.ProposalID = a.ProposalID
+           JOIN dbo.Freelancer f ON f.FreelancerID = p.FreelancerID
+           WHERE a.AssignmentStatus <> N'Terminated') asg ON asg.ProjectID = pj.ProjectID;
+GO
+
+-- ---------------------------------------------------------------------------
+-- VIEW 6: vw_MonthlyRevenue  (revenue trend analysis)
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER VIEW dbo.vw_MonthlyRevenue
+AS
+SELECT  YEAR(py.PaymentDate)                      AS PaymentYear,
+        MONTH(py.PaymentDate)                     AS PaymentMonth,
+        CONVERT(CHAR(7), py.PaymentDate, 126)     AS YearMonth,       -- 'yyyy-mm'
+        COUNT(*)                                  AS PaymentCount,
+        SUM(py.Amount)                            AS GrossVolume,
+        SUM(py.PlatformFee)                       AS PlatformRevenue,
+        SUM(py.FreelancerPayout)                  AS FreelancerPayouts,
+        COUNT(DISTINCT py.AssignmentID)           AS ProjectsPaid
+FROM dbo.Payment py
+WHERE py.PaymentStatus = N'Completed'
+GROUP BY YEAR(py.PaymentDate), MONTH(py.PaymentDate), CONVERT(CHAR(7), py.PaymentDate, 126);
+GO
+
+/* ============================================================================
+   SECTION 6 - STORED PROCEDURES
+   All write procedures use explicit transactions with TRY / CATCH and
+   XACT_STATE() checks so partial writes are never committed on error.
+   ============================================================================ */
+
+-- ---------------------------------------------------------------------------
+-- SP 1: sp_AuthenticateUser
+-- Verifies email & password against salted SHA2_256 hash and returns profile.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_AuthenticateUser
+    @Email    NVARCHAR(150),
+    @Password NVARCHAR(128)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @UserID INT, @Status NVARCHAR(20), @Salt NVARCHAR(36), @Hash VARBINARY(32);
+
+    SELECT @UserID = UserID, @Status = AccountStatus, @Salt = PasswordSalt, @Hash = PasswordHash
+    FROM dbo.PlatformUser
+    WHERE Email = LOWER(LTRIM(RTRIM(@Email)));
+
+    IF @UserID IS NULL OR @Hash <> dbo.fn_HashPassword(@Password, @Salt)
+        THROW 50100, N'Invalid email address or password.', 1;
+
+    IF @Status <> N'Active'
+        THROW 50101, N'This account is currently suspended or deactivated.', 1;
+
+    UPDATE dbo.PlatformUser SET LastLoginAt = SYSDATETIME() WHERE UserID = @UserID;
+
+    SELECT  u.UserID,
+            u.Email,
+            u.UserRole,
+            u.AccountStatus,
+            u.PhoneNumber,
+            u.CreatedAt,
+            u.LastLoginAt,
+            f.FreelancerID,
+            c.ClientID,
+            s.StaffID,
+            COALESCE(f.FirstName + N' ' + f.LastName, c.DisplayName, s.FullName) AS DisplayName,
+            COALESCE(f.ProfessionalTitle, c.Industry, s.JobTitle)                AS Subtitle,
+            COALESCE(f.AvatarURL, c.AvatarURL)                                   AS AvatarURL
+    FROM dbo.PlatformUser u
+    LEFT JOIN dbo.Freelancer f ON f.UserID = u.UserID
+    LEFT JOIN dbo.Client c     ON c.UserID = u.UserID
+    LEFT JOIN dbo.Staff s      ON s.UserID = u.UserID
+    WHERE u.UserID = @UserID;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 2: sp_RegisterFreelancer
+-- Atomically creates PlatformUser + Freelancer profile (+ optional skills JSON).
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_RegisterFreelancer
+    @Email             NVARCHAR(150),
+    @Password          NVARCHAR(128),
+    @PhoneNumber       NVARCHAR(20)   = NULL,
+    @FirstName         NVARCHAR(50),
+    @LastName          NVARCHAR(50),
+    @ProfessionalTitle NVARCHAR(120),
+    @Bio               NVARCHAR(1000) = NULL,
+    @HourlyRate        DECIMAL(10,2),
+    @ExperienceYears   TINYINT        = 0,
+    @Country           NVARCHAR(60),
+    @PortfolioURL      NVARCHAR(255)  = NULL,
+    @SkillsJson        NVARCHAR(MAX)  = NULL    -- [{"skillId":1,"proficiencyLevel":"Expert","yearsOfExperience":4}]
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        DECLARE @CleanEmail NVARCHAR(150) = LOWER(LTRIM(RTRIM(@Email)));
+        IF EXISTS (SELECT 1 FROM dbo.PlatformUser WHERE Email = @CleanEmail)
+            THROW 50102, N'An account with this email address already exists.', 1;
+
+        DECLARE @Salt NVARCHAR(36) = CONVERT(NVARCHAR(36), NEWID());
+        DECLARE @UserID INT, @FreelancerID INT;
+
+        INSERT INTO dbo.PlatformUser (Email, PasswordHash, PasswordSalt, UserRole, PhoneNumber)
+        VALUES (@CleanEmail, dbo.fn_HashPassword(@Password, @Salt), @Salt, N'Freelancer', @PhoneNumber);
+        SET @UserID = SCOPE_IDENTITY();
+
+        INSERT INTO dbo.Freelancer (UserID, FirstName, LastName, ProfessionalTitle, Bio, HourlyRate, ExperienceYears, Country, PortfolioURL)
+        VALUES (@UserID, @FirstName, @LastName, @ProfessionalTitle, @Bio, @HourlyRate, @ExperienceYears, @Country, @PortfolioURL);
+        SET @FreelancerID = SCOPE_IDENTITY();
+
+        IF @SkillsJson IS NOT NULL AND ISJSON(@SkillsJson) = 1
+        BEGIN
+            INSERT INTO dbo.FreelancerSkill (FreelancerID, SkillID, ProficiencyLevel, YearsOfExperience)
+            SELECT @FreelancerID, SkillID, ISNULL(ProficiencyLevel, N'Intermediate'), ISNULL(YearsOfExperience, 0)
+            FROM OPENJSON(@SkillsJson)
+            WITH (
+                SkillID           INT           '$.skillId',
+                ProficiencyLevel  NVARCHAR(20)  '$.proficiencyLevel',
+                YearsOfExperience DECIMAL(4,1)  '$.yearsOfExperience'
+            );
+        END
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.vw_FreelancerProjectSummary WHERE FreelancerID = @FreelancerID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 3: sp_RegisterClient
+-- Atomically creates PlatformUser + Client/Organization profile.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_RegisterClient
+    @Email         NVARCHAR(150),
+    @Password      NVARCHAR(128),
+    @PhoneNumber   NVARCHAR(20)   = NULL,
+    @ClientType    NVARCHAR(20)   = N'Organization',
+    @DisplayName   NVARCHAR(120),
+    @ContactPerson NVARCHAR(100),
+    @Industry      NVARCHAR(60),
+    @Country       NVARCHAR(60),
+    @CompanySize   NVARCHAR(20)   = NULL,
+    @Website       NVARCHAR(255)  = NULL,
+    @Description   NVARCHAR(1000) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        DECLARE @CleanEmail NVARCHAR(150) = LOWER(LTRIM(RTRIM(@Email)));
+        IF EXISTS (SELECT 1 FROM dbo.PlatformUser WHERE Email = @CleanEmail)
+            THROW 50102, N'An account with this email address already exists.', 1;
+
+        DECLARE @Salt NVARCHAR(36) = CONVERT(NVARCHAR(36), NEWID());
+        DECLARE @UserID INT, @ClientID INT;
+
+        INSERT INTO dbo.PlatformUser (Email, PasswordHash, PasswordSalt, UserRole, PhoneNumber)
+        VALUES (@CleanEmail, dbo.fn_HashPassword(@Password, @Salt), @Salt, N'Client', @PhoneNumber);
+        SET @UserID = SCOPE_IDENTITY();
+
+        INSERT INTO dbo.Client (UserID, ClientType, DisplayName, ContactPerson, Industry, Country, CompanySize, Website, Description)
+        VALUES (@UserID, @ClientType, @DisplayName, @ContactPerson, @Industry, @Country, @CompanySize, @Website, @Description);
+        SET @ClientID = SCOPE_IDENTITY();
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.vw_ClientProjectSummary WHERE ClientID = @ClientID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 4: sp_CreateProject
+-- Creates a new AI project along with its required AI skills and structured
+-- project requirements in one atomic transaction.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_CreateProject
+    @ClientID         INT,
+    @CategoryID       INT,
+    @Title            NVARCHAR(150),
+    @Description      NVARCHAR(2000),
+    @BudgetType       NVARCHAR(10)   = N'Fixed',
+    @BudgetMin        DECIMAL(12,2),
+    @BudgetMax        DECIMAL(12,2),
+    @ExperienceLevel  NVARCHAR(20)   = N'Intermediate',
+    @Deadline         DATE           = NULL,
+    @SkillIDsCsv      NVARCHAR(500)  = NULL,   -- e.g. '1,4,7'
+    @RequirementsJson NVARCHAR(MAX)  = NULL    -- [{"requirementType":"Technical","description":"...","priority":"High","isMandatory":true}]
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.Client c JOIN dbo.PlatformUser u ON u.UserID = c.UserID
+                       WHERE c.ClientID = @ClientID AND u.AccountStatus = N'Active')
+            THROW 50110, N'Client account not found or inactive.', 1;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.AICategory WHERE CategoryID = @CategoryID AND IsActive = 1)
+            THROW 50111, N'Selected AI category does not exist or is inactive.', 1;
+
+        IF @BudgetMax < @BudgetMin
+            THROW 50112, N'Maximum budget must be greater than or equal to minimum budget.', 1;
+
+        DECLARE @ProjectID INT;
+
+        INSERT INTO dbo.Project (ClientID, CategoryID, Title, Description, BudgetType, BudgetMin, BudgetMax, ExperienceLevel, Deadline)
+        VALUES (@ClientID, @CategoryID, @Title, @Description, @BudgetType, @BudgetMin, @BudgetMax, @ExperienceLevel, @Deadline);
+        SET @ProjectID = SCOPE_IDENTITY();
+
+        -- Attach required skills from CSV list.
+        IF @SkillIDsCsv IS NOT NULL AND LEN(LTRIM(RTRIM(@SkillIDsCsv))) > 0
+        BEGIN
+            INSERT INTO dbo.ProjectSkill (ProjectID, SkillID, ImportanceLevel)
+            SELECT DISTINCT @ProjectID, TRY_CAST(LTRIM(RTRIM(value)) AS INT), N'Required'
+            FROM STRING_SPLIT(@SkillIDsCsv, N',')
+            WHERE TRY_CAST(LTRIM(RTRIM(value)) AS INT) IS NOT NULL
+              AND EXISTS (SELECT 1 FROM dbo.AISkill s WHERE s.SkillID = TRY_CAST(LTRIM(RTRIM(value)) AS INT));
+        END
+
+        -- Attach structured project requirements from JSON array.
+        IF @RequirementsJson IS NOT NULL AND ISJSON(@RequirementsJson) = 1
+        BEGIN
+            INSERT INTO dbo.ProjectRequirement (ProjectID, RequirementType, Description, Priority, IsMandatory)
+            SELECT @ProjectID,
+                   ISNULL(RequirementType, N'Functional'),
+                   Description,
+                   ISNULL(Priority, N'Medium'),
+                   ISNULL(IsMandatory, 1)
+            FROM OPENJSON(@RequirementsJson)
+            WITH (
+                RequirementType NVARCHAR(20)  '$.requirementType',
+                Description     NVARCHAR(500) '$.description',
+                Priority        NVARCHAR(10)  '$.priority',
+                IsMandatory     BIT           '$.isMandatory'
+            )
+            WHERE Description IS NOT NULL AND LEN(LTRIM(RTRIM(Description))) > 0;
+        END
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.vw_ProjectBoard WHERE ProjectID = @ProjectID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 5: sp_SubmitProposal
+-- Allows an active freelancer to bid on an Open AI project.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_SubmitProposal
+    @ProjectID     INT,
+    @FreelancerID  INT,
+    @CoverLetter   NVARCHAR(2000),
+    @BidAmount     DECIMAL(12,2),
+    @EstimatedDays SMALLINT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.Project WHERE ProjectID = @ProjectID AND ProjectStatus = N'Open')
+            THROW 50120, N'Proposals can only be submitted for Open projects.', 1;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.Freelancer f JOIN dbo.PlatformUser u ON u.UserID = f.UserID
+                       WHERE f.FreelancerID = @FreelancerID AND u.AccountStatus = N'Active')
+            THROW 50121, N'Freelancer account not found or inactive.', 1;
+
+        IF EXISTS (SELECT 1 FROM dbo.Proposal WHERE ProjectID = @ProjectID AND FreelancerID = @FreelancerID)
+            THROW 50122, N'You have already submitted a proposal for this project.', 1;
+
+        DECLARE @ProposalID INT;
+
+        INSERT INTO dbo.Proposal (ProjectID, FreelancerID, CoverLetter, BidAmount, EstimatedDays)
+        VALUES (@ProjectID, @FreelancerID, @CoverLetter, @BidAmount, @EstimatedDays);
+        SET @ProposalID = SCOPE_IDENTITY();
+
+        COMMIT TRAN;
+
+        SELECT  p.*,
+                pj.Title AS ProjectTitle,
+                f.FirstName + N' ' + f.LastName AS FreelancerName,
+                dbo.fn_GetFreelancerSkillMatch(@FreelancerID, @ProjectID) AS SkillMatchPercent
+        FROM dbo.Proposal p
+        JOIN dbo.Project pj   ON pj.ProjectID = p.ProjectID
+        JOIN dbo.Freelancer f ON f.FreelancerID = p.FreelancerID
+        WHERE p.ProposalID = @ProposalID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 6: sp_AssignFreelancer
+-- Client selects a proposal and assigns the freelancer.
+-- Fires trg_Assignment_AfterInsert -> updates Proposal & Project statuses.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_AssignFreelancer
+    @ProposalID    INT,
+    @AgreedAmount  DECIMAL(12,2) = NULL,
+    @DueDate       DATE          = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        DECLARE @BidAmount DECIMAL(12,2), @EstDays SMALLINT, @ProjectDeadline DATE;
+
+        SELECT @BidAmount = p.BidAmount, @EstDays = p.EstimatedDays, @ProjectDeadline = pj.Deadline
+        FROM dbo.Proposal p
+        JOIN dbo.Project pj ON pj.ProjectID = p.ProjectID
+        WHERE p.ProposalID = @ProposalID;
+
+        IF @BidAmount IS NULL
+            THROW 50130, N'Proposal not found.', 1;
+
+        DECLARE @FinalAmount DECIMAL(12,2) = ISNULL(@AgreedAmount, @BidAmount);
+        DECLARE @StartDate   DATE          = CAST(SYSDATETIME() AS DATE);
+        DECLARE @FinalDue    DATE          = COALESCE(@DueDate, @ProjectDeadline, DATEADD(DAY, @EstDays, @StartDate));
+        IF @FinalDue < @StartDate SET @FinalDue = DATEADD(DAY, @EstDays, @StartDate);
+
+        DECLARE @AssignmentID INT;
+
+        INSERT INTO dbo.ProjectAssignment (ProposalID, AgreedAmount, StartDate, DueDate)
+        VALUES (@ProposalID, @FinalAmount, @StartDate, @FinalDue);
+        SET @AssignmentID = SCOPE_IDENTITY();
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.vw_ProjectPaymentSummary WHERE AssignmentID = @AssignmentID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 7: sp_UpdateAssignmentProgress
+-- Updates progress percentage or transitions assignment status (Completed /
+-- Terminated), firing trg_Assignment_AfterUpdate to keep Project in sync.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_UpdateAssignmentProgress
+    @AssignmentID     INT,
+    @ProgressPercent  TINYINT      = NULL,
+    @AssignmentStatus NVARCHAR(20) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.ProjectAssignment WHERE AssignmentID = @AssignmentID)
+            THROW 50135, N'Assignment not found.', 1;
+
+        UPDATE dbo.ProjectAssignment
+        SET    ProgressPercent  = ISNULL(@ProgressPercent, ProgressPercent),
+               AssignmentStatus = ISNULL(@AssignmentStatus, AssignmentStatus)
+        WHERE  AssignmentID = @AssignmentID;
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.vw_ProjectPaymentSummary WHERE AssignmentID = @AssignmentID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 8: sp_RecordPayment
+-- Records a client payment against an assignment.
+-- Fires trg_Payment_SyncAssignmentBalance -> calculates PlatformFee via UDF
+-- and automatically recalculates AmountPaid, OutstandingAmount & PaymentStatus.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_RecordPayment
+    @AssignmentID   INT,
+    @Amount         DECIMAL(12,2),
+    @PaymentMethod  NVARCHAR(20),
+    @TransactionRef NVARCHAR(50)  = NULL,
+    @PaymentStatus  NVARCHAR(20)  = N'Completed',
+    @Notes          NVARCHAR(255) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.ProjectAssignment WHERE AssignmentID = @AssignmentID)
+            THROW 50140, N'Project assignment not found.', 1;
+
+        DECLARE @Ref NVARCHAR(50) = ISNULL(NULLIF(LTRIM(RTRIM(@TransactionRef)), N''),
+                                           N'TXN-' + CONVERT(NVARCHAR(8), SYSDATETIME(), 112) + N'-' + UPPER(LEFT(CONVERT(NVARCHAR(36), NEWID()), 8)));
+
+        DECLARE @PaymentID INT;
+
+        INSERT INTO dbo.Payment (AssignmentID, Amount, PaymentMethod, TransactionRef, PaymentStatus, Notes)
+        VALUES (@AssignmentID, @Amount, @PaymentMethod, @Ref, @PaymentStatus, @Notes);
+        SET @PaymentID = SCOPE_IDENTITY();
+
+        COMMIT TRAN;
+
+        SELECT  py.PaymentID,
+                py.AssignmentID,
+                py.Amount,
+                py.PlatformFee,
+                py.FreelancerPayout,
+                py.PaymentMethod,
+                py.TransactionRef,
+                py.PaymentStatus,
+                py.PaymentDate,
+                py.Notes,
+                a.AgreedAmount,
+                a.AmountPaid        AS AssignmentAmountPaid,
+                a.OutstandingAmount AS AssignmentOutstanding,
+                a.PaymentStatus     AS AssignmentPaymentStatus
+        FROM dbo.Payment py
+        JOIN dbo.ProjectAssignment a ON a.AssignmentID = py.AssignmentID
+        WHERE py.PaymentID = @PaymentID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 9: sp_SubmitReview
+-- Records a mutual review (Client -> Freelancer or Freelancer -> Client).
+-- Fires trg_Review_ValidateAssignment to guarantee the assignment is Completed.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_SubmitReview
+    @AssignmentID INT,
+    @ReviewerRole NVARCHAR(20),
+    @Rating       TINYINT,
+    @Comment      NVARCHAR(1000) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        IF EXISTS (SELECT 1 FROM dbo.Review WHERE AssignmentID = @AssignmentID AND ReviewerRole = @ReviewerRole)
+            THROW 50150, N'A review from this role has already been submitted for this assignment.', 1;
+
+        DECLARE @ReviewID INT;
+
+        INSERT INTO dbo.Review (AssignmentID, ReviewerRole, Rating, Comment)
+        VALUES (@AssignmentID, @ReviewerRole, @Rating, @Comment);
+        SET @ReviewID = SCOPE_IDENTITY();
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.Review WHERE ReviewID = @ReviewID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 10: sp_FindFreelancersBySkills
+-- Retrieves active freelancers filtered by required AI skills (CSV of IDs or
+-- names), category, availability, max hourly rate, min rating, or search text.
+-- Ranks results by skill match percentage, then average rating.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_FindFreelancersBySkills
+    @SkillIDsCsv        NVARCHAR(500) = NULL,   -- e.g. '1,2,5'
+    @CategoryID         INT           = NULL,
+    @Search             NVARCHAR(100) = NULL,
+    @AvailabilityStatus NVARCHAR(20)  = NULL,
+    @MaxHourlyRate      DECIMAL(10,2) = NULL,
+    @MinRating          DECIMAL(3,2)  = NULL,
+    @RequireAllSkills   BIT           = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @ReqSkills TABLE (SkillID INT PRIMARY KEY);
+
+    IF @SkillIDsCsv IS NOT NULL AND LEN(LTRIM(RTRIM(@SkillIDsCsv))) > 0
+    BEGIN
+        INSERT INTO @ReqSkills (SkillID)
+        SELECT DISTINCT TRY_CAST(LTRIM(RTRIM(value)) AS INT)
+        FROM STRING_SPLIT(@SkillIDsCsv, N',')
+        WHERE TRY_CAST(LTRIM(RTRIM(value)) AS INT) IS NOT NULL;
+    END
+
+    DECLARE @ReqCount INT = (SELECT COUNT(*) FROM @ReqSkills);
+
+    SELECT  v.*,
+            ISNULL(m.MatchedCount, 0) AS MatchedSkillCount,
+            @ReqCount                 AS RequestedSkillCount,
+            CASE WHEN @ReqCount = 0 THEN 100.0
+                 ELSE CAST(100.0 * ISNULL(m.MatchedCount, 0) / @ReqCount AS DECIMAL(5,1))
+            END                       AS SkillMatchPercent
+    FROM dbo.vw_FreelancerProjectSummary v
+    LEFT JOIN (
+        SELECT fs.FreelancerID, COUNT(*) AS MatchedCount
+        FROM dbo.FreelancerSkill fs
+        JOIN @ReqSkills rs ON rs.SkillID = fs.SkillID
+        GROUP BY fs.FreelancerID
+    ) m ON m.FreelancerID = v.FreelancerID
+    WHERE v.AccountStatus = N'Active'
+      AND (@ReqCount = 0 OR (@RequireAllSkills = 0 AND ISNULL(m.MatchedCount, 0) > 0)
+                         OR (@RequireAllSkills = 1 AND ISNULL(m.MatchedCount, 0) = @ReqCount))
+      AND (@CategoryID IS NULL OR EXISTS (
+            SELECT 1 FROM dbo.FreelancerSkill fs2
+            JOIN dbo.AISkill s2 ON s2.SkillID = fs2.SkillID
+            WHERE fs2.FreelancerID = v.FreelancerID AND s2.CategoryID = @CategoryID))
+      AND (@AvailabilityStatus IS NULL OR v.AvailabilityStatus = @AvailabilityStatus)
+      AND (@MaxHourlyRate IS NULL OR v.HourlyRate <= @MaxHourlyRate)
+      AND (@MinRating IS NULL OR v.AvgRating >= @MinRating)
+      AND (@Search IS NULL OR LEN(LTRIM(RTRIM(@Search))) = 0
+           OR v.FreelancerName    LIKE N'%' + @Search + N'%'
+           OR v.ProfessionalTitle LIKE N'%' + @Search + N'%'
+           OR ISNULL(v.Bio, N'')  LIKE N'%' + @Search + N'%'
+           OR ISNULL(v.SkillList, N'') LIKE N'%' + @Search + N'%')
+    ORDER BY
+        CASE WHEN @ReqCount > 0 THEN ISNULL(m.MatchedCount, 0) ELSE 0 END DESC,
+        v.IsVerified DESC,
+        v.AvgRating DESC,
+        v.CompletedProjects DESC;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 11: sp_ResolveComplaint
+-- Lets administrative staff triage, assign, resolve, or dismiss disputes.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_ResolveComplaint
+    @ComplaintID     INT,
+    @StaffID         INT,
+    @ComplaintStatus NVARCHAR(20),
+    @Resolution      NVARCHAR(1000) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.Complaint WHERE ComplaintID = @ComplaintID)
+            THROW 50160, N'Complaint not found.', 1;
+
+        UPDATE dbo.Complaint
+        SET    AssignedStaffID = @StaffID,
+               ComplaintStatus = @ComplaintStatus,
+               Resolution      = ISNULL(@Resolution, Resolution),
+               ResolvedAt      = CASE WHEN @ComplaintStatus IN (N'Resolved', N'Dismissed') THEN ISNULL(ResolvedAt, SYSDATETIME()) ELSE NULL END
+        WHERE  ComplaintID = @ComplaintID;
+
+        COMMIT TRAN;
+
+        SELECT * FROM dbo.Complaint WHERE ComplaintID = @ComplaintID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 12: sp_GeneratePlatformDashboardReport
+-- Executive / Manager multi-resultset analytics report.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_GeneratePlatformDashboardReport
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- Result Set 1: High-level Platform KPIs
+    SELECT
+        (SELECT COUNT(*) FROM dbo.Freelancer f JOIN dbo.PlatformUser u ON u.UserID = f.UserID WHERE u.AccountStatus = N'Active') AS ActiveFreelancers,
+        (SELECT COUNT(*) FROM dbo.Client c     JOIN dbo.PlatformUser u ON u.UserID = c.UserID WHERE u.AccountStatus = N'Active') AS ActiveClients,
+        (SELECT COUNT(*) FROM dbo.AIService WHERE IsActive = 1)                                                                  AS ActiveServices,
+        (SELECT COUNT(*) FROM dbo.Project)                                                                                       AS TotalProjects,
+        (SELECT COUNT(*) FROM dbo.Project WHERE ProjectStatus = N'Open')                                                         AS OpenProjects,
+        (SELECT COUNT(*) FROM dbo.Project WHERE ProjectStatus = N'In Progress')                                                  AS InProgressProjects,
+        (SELECT COUNT(*) FROM dbo.Project WHERE ProjectStatus = N'Completed')                                                    AS CompletedProjects,
+        (SELECT COUNT(*) FROM dbo.Proposal)                                                                                      AS TotalProposals,
+        ISNULL((SELECT SUM(Amount)      FROM dbo.Payment WHERE PaymentStatus = N'Completed'), 0)                                 AS GrossPaymentVolume,
+        ISNULL((SELECT SUM(PlatformFee) FROM dbo.Payment WHERE PaymentStatus = N'Completed'), 0)                                 AS TotalPlatformRevenue,
+        ISNULL((SELECT SUM(OutstandingAmount) FROM dbo.ProjectAssignment WHERE AssignmentStatus <> N'Terminated'), 0)            AS TotalOutstanding,
+        ISNULL((SELECT CAST(AVG(CAST(Rating AS DECIMAL(4,2))) AS DECIMAL(3,2)) FROM dbo.Review), 0)                              AS AvgPlatformRating,
+        (SELECT COUNT(*) FROM dbo.Complaint WHERE ComplaintStatus IN (N'Open', N'Under Review'))                                 AS OpenComplaints;
+
+    -- Result Set 2: Domain / AI Category Performance Breakdown
+    SELECT  cat.CategoryID,
+            cat.CategoryName,
+            ISNULL(pj.ProjectCount, 0)       AS ProjectCount,
+            ISNULL(pj.OpenCount, 0)          AS OpenCount,
+            ISNULL(pj.CompletedCount, 0)     AS CompletedCount,
+            ISNULL(sv.ServiceCount, 0)       AS ServiceCount,
+            ISNULL(sk.SkillCount, 0)         AS SkillCount,
+            ISNULL(rev.GrossVolume, 0)       AS GrossVolume,
+            ISNULL(rev.PlatformRevenue, 0)   AS PlatformRevenue
+    FROM dbo.AICategory cat
+    LEFT JOIN (SELECT CategoryID, COUNT(*) AS ProjectCount,
+                      SUM(CASE WHEN ProjectStatus = N'Open' THEN 1 ELSE 0 END) AS OpenCount,
+                      SUM(CASE WHEN ProjectStatus = N'Completed' THEN 1 ELSE 0 END) AS CompletedCount
+               FROM dbo.Project GROUP BY CategoryID) pj ON pj.CategoryID = cat.CategoryID
+    LEFT JOIN (SELECT CategoryID, COUNT(*) AS ServiceCount FROM dbo.AIService WHERE IsActive = 1 GROUP BY CategoryID) sv ON sv.CategoryID = cat.CategoryID
+    LEFT JOIN (SELECT CategoryID, COUNT(*) AS SkillCount   FROM dbo.AISkill   WHERE IsActive = 1 GROUP BY CategoryID) sk ON sk.CategoryID = cat.CategoryID
+    LEFT JOIN (SELECT prj.CategoryID, SUM(py.Amount) AS GrossVolume, SUM(py.PlatformFee) AS PlatformRevenue
+               FROM dbo.Payment py
+               JOIN dbo.ProjectAssignment a ON a.AssignmentID = py.AssignmentID
+               JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+               JOIN dbo.Project prj         ON prj.ProjectID = p.ProjectID
+               WHERE py.PaymentStatus = N'Completed'
+               GROUP BY prj.CategoryID) rev ON rev.CategoryID = cat.CategoryID
+    ORDER BY GrossVolume DESC, ProjectCount DESC;
+
+    -- Result Set 3: Monthly Revenue & Volume Trends
+    SELECT * FROM dbo.vw_MonthlyRevenue ORDER BY PaymentYear, PaymentMonth;
+
+    -- Result Set 4: Top Freelancers by Earnings & Rating
+    SELECT TOP (8)
+            FreelancerID, FreelancerName, ProfessionalTitle, Country, IsVerified,
+            CompletedProjects, ActiveProjects, GrossEarnings, NetEarnings, AvgRating, ReviewCount, ActiveServices
+    FROM dbo.vw_FreelancerProjectSummary
+    ORDER BY GrossEarnings DESC, AvgRating DESC;
+
+    -- Result Set 5: Top Clients by Spend
+    SELECT TOP (8)
+            ClientID, ClientName, ClientType, Industry, Country,
+            TotalProjects, CompletedProjects, TotalSpent, OutstandingBalance, AvgRatingReceived
+    FROM dbo.vw_ClientProjectSummary
+    ORDER BY TotalSpent DESC, TotalProjects DESC;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 13: sp_GenerateRevenueReport
+-- Detailed payment & platform commission report filterable by date & category.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_GenerateRevenueReport
+    @StartDate  DATE = NULL,
+    @EndDate    DATE = NULL,
+    @CategoryID INT  = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- Result Set 1: Summary totals
+    SELECT  COUNT(*)                                                                  AS TransactionCount,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.Amount END), 0)           AS GrossVolume,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.PlatformFee END), 0)      AS PlatformRevenue,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.FreelancerPayout END), 0) AS FreelancerPayouts,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Pending'   THEN py.Amount END), 0)           AS PendingVolume,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Refunded'  THEN py.Amount END), 0)           AS RefundedVolume
+    FROM dbo.Payment py
+    JOIN dbo.ProjectAssignment a ON a.AssignmentID = py.AssignmentID
+    JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+    JOIN dbo.Project pj          ON pj.ProjectID = p.ProjectID
+    WHERE (@StartDate  IS NULL OR CAST(py.PaymentDate AS DATE) >= @StartDate)
+      AND (@EndDate    IS NULL OR CAST(py.PaymentDate AS DATE) <= @EndDate)
+      AND (@CategoryID IS NULL OR pj.CategoryID = @CategoryID);
+
+    -- Result Set 2: Itemised payment ledger
+    SELECT  py.PaymentID,
+            py.TransactionRef,
+            py.PaymentDate,
+            py.Amount,
+            py.PlatformFee,
+            py.FreelancerPayout,
+            py.PaymentMethod,
+            py.PaymentStatus,
+            py.Notes,
+            pj.ProjectID,
+            pj.Title                          AS ProjectTitle,
+            cat.CategoryName,
+            c.DisplayName                     AS ClientName,
+            f.FirstName + N' ' + f.LastName   AS FreelancerName,
+            a.AssignmentID,
+            a.PaymentStatus                   AS AssignmentPaymentStatus
+    FROM dbo.Payment py
+    JOIN dbo.ProjectAssignment a ON a.AssignmentID = py.AssignmentID
+    JOIN dbo.Proposal p          ON p.ProposalID = a.ProposalID
+    JOIN dbo.Project pj          ON pj.ProjectID = p.ProjectID
+    JOIN dbo.AICategory cat      ON cat.CategoryID = pj.CategoryID
+    JOIN dbo.Client c            ON c.ClientID = pj.ClientID
+    JOIN dbo.Freelancer f        ON f.FreelancerID = p.FreelancerID
+    WHERE (@StartDate  IS NULL OR CAST(py.PaymentDate AS DATE) >= @StartDate)
+      AND (@EndDate    IS NULL OR CAST(py.PaymentDate AS DATE) <= @EndDate)
+      AND (@CategoryID IS NULL OR pj.CategoryID = @CategoryID)
+    ORDER BY py.PaymentDate DESC;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 14: sp_GenerateProjectReport
+-- Filtered report of projects, proposals, assignment progress & financials.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_GenerateProjectReport
+    @ProjectStatus NVARCHAR(20) = NULL,
+    @CategoryID    INT          = NULL,
+    @ClientID      INT          = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT  b.ProjectID,
+            b.Title,
+            b.CategoryName,
+            b.ClientName,
+            b.BudgetType,
+            b.BudgetMin,
+            b.BudgetMax,
+            b.ExperienceLevel,
+            b.ProjectStatus,
+            b.PostedAt,
+            b.Deadline,
+            b.ProposalCount,
+            b.AvgBid,
+            b.RequiredSkills,
+            b.AssignedFreelancerName,
+            ISNULL(ps.AgreedAmount, 0)       AS AgreedAmount,
+            ISNULL(ps.AmountPaid, 0)         AS AmountPaid,
+            ISNULL(ps.OutstandingAmount, 0)  AS OutstandingAmount,
+            ISNULL(ps.PaymentStatus, N'N/A') AS PaymentStatus,
+            ISNULL(ps.ProgressPercent, 0)    AS ProgressPercent
+    FROM dbo.vw_ProjectBoard b
+    LEFT JOIN dbo.vw_ProjectPaymentSummary ps ON ps.AssignmentID = b.AssignmentID
+    WHERE (@ProjectStatus IS NULL OR b.ProjectStatus = @ProjectStatus)
+      AND (@CategoryID    IS NULL OR b.CategoryID = @CategoryID)
+      AND (@ClientID      IS NULL OR b.ClientID = @ClientID)
+    ORDER BY b.PostedAt DESC;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- SP 15: sp_OrderAIService
+-- Direct checkout / purchase of a productised AI Service by a Client.
+-- Atomically creates the scoped Project, ProjectRequirement, accepted Proposal,
+-- and ProjectAssignment (firing trg_Assignment_AfterInsert -> 'In Progress'),
+-- plus an optional immediate Payment (firing trg_Payment_SyncAssignmentBalance).
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER PROCEDURE dbo.sp_OrderAIService
+    @ClientID       INT,
+    @ServiceID      INT,
+    @OrderNotes     NVARCHAR(1000) = NULL,
+    @PayNow         BIT            = 1,
+    @PaymentMethod  NVARCHAR(20)   = N'Stripe'
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        -- Validate active client
+        IF NOT EXISTS (SELECT 1 FROM dbo.Client c JOIN dbo.PlatformUser u ON u.UserID = c.UserID
+                       WHERE c.ClientID = @ClientID AND u.AccountStatus = N'Active')
+            THROW 50170, N'Client account not found or inactive.', 1;
+
+        -- Load service + active freelancer details
+        DECLARE @FreelancerID INT, @CategoryID INT, @Title NVARCHAR(150), @Desc NVARCHAR(1000),
+                @PricingModel NVARCHAR(10), @BasePrice DECIMAL(12,2), @DeliveryDays SMALLINT;
+
+        SELECT  @FreelancerID = s.FreelancerID,
+                @CategoryID   = s.CategoryID,
+                @Title        = s.ServiceTitle,
+                @Desc         = s.Description,
+                @PricingModel = s.PricingModel,
+                @BasePrice    = s.BasePrice,
+                @DeliveryDays = s.DeliveryDays
+        FROM dbo.AIService s
+        JOIN dbo.Freelancer f   ON f.FreelancerID = s.FreelancerID
+        JOIN dbo.PlatformUser u ON u.UserID = f.UserID
+        WHERE s.ServiceID = @ServiceID AND s.IsActive = 1 AND u.AccountStatus = N'Active';
+
+        IF @FreelancerID IS NULL
+            THROW 50171, N'Selected AI service is not available or inactive.', 1;
+
+        DECLARE @StartDate DATE = CAST(SYSDATETIME() AS DATE);
+        DECLARE @DueDate   DATE = DATEADD(DAY, @DeliveryDays, @StartDate);
+        DECLARE @FullDesc  NVARCHAR(2000) = LEFT(
+            N'[Direct Service Order #' + CAST(@ServiceID AS NVARCHAR(10)) + N'] ' + @Desc
+            + CASE WHEN NULLIF(LTRIM(RTRIM(@OrderNotes)), N'') IS NOT NULL
+                   THEN N' | Client Notes: ' + LTRIM(RTRIM(@OrderNotes))
+                   ELSE N'' END,
+            2000);
+
+        -- 1. Create scoped Project
+        DECLARE @ProjectID INT;
+        INSERT INTO dbo.Project (ClientID, CategoryID, Title, Description, BudgetType, BudgetMin, BudgetMax, ExperienceLevel, Deadline)
+        VALUES (@ClientID, @CategoryID, @Title, @FullDesc, @PricingModel, @BasePrice, @BasePrice, N'Expert', @DueDate);
+        SET @ProjectID = SCOPE_IDENTITY();
+
+        -- 2. Attach structured deliverable requirement
+        INSERT INTO dbo.ProjectRequirement (ProjectID, RequirementType, Description, Priority, IsMandatory)
+        VALUES (@ProjectID, N'Deliverable',
+                LEFT(N'Deliver service package "' + @Title + N'" within ' + CAST(@DeliveryDays AS NVARCHAR(10)) + N' days.'
+                     + CASE WHEN NULLIF(LTRIM(RTRIM(@OrderNotes)), N'') IS NOT NULL
+                            THEN N' Notes: ' + LTRIM(RTRIM(@OrderNotes)) ELSE N'' END, 500),
+                N'High', 1);
+
+        -- 3. Create matching Proposal for the service provider
+        DECLARE @ProposalID INT;
+        INSERT INTO dbo.Proposal (ProjectID, FreelancerID, CoverLetter, BidAmount, EstimatedDays)
+        VALUES (@ProjectID, @FreelancerID,
+                N'Direct AI Service package order accepted automatically at listed service rate.',
+                @BasePrice, @DeliveryDays);
+        SET @ProposalID = SCOPE_IDENTITY();
+
+        -- 4. Create ProjectAssignment (fires trg_Assignment_AfterInsert -> Project='In Progress', Proposal='Accepted')
+        DECLARE @AssignmentID INT;
+        INSERT INTO dbo.ProjectAssignment (ProposalID, AgreedAmount, StartDate, DueDate)
+        VALUES (@ProposalID, @BasePrice, @StartDate, @DueDate);
+        SET @AssignmentID = SCOPE_IDENTITY();
+
+        -- 5. Optional immediate full payment (fires trg_Payment_SyncAssignmentBalance -> 'Fully Paid' + UDF fee)
+        DECLARE @TxnRef NVARCHAR(50) = NULL;
+        IF @PayNow = 1
+        BEGIN
+            SET @TxnRef = N'SVC-' + CONVERT(NVARCHAR(8), SYSDATETIME(), 112) + N'-' + UPPER(LEFT(CONVERT(NVARCHAR(36), NEWID()), 8));
+            INSERT INTO dbo.Payment (AssignmentID, Amount, PaymentMethod, TransactionRef, PaymentStatus, Notes)
+            VALUES (@AssignmentID, @BasePrice, ISNULL(@PaymentMethod, N'Stripe'), @TxnRef, N'Completed',
+                    N'Upfront purchase of AI Service #' + CAST(@ServiceID AS NVARCHAR(10)));
+        END
+
+        COMMIT TRAN;
+
+        SELECT v.*, @TxnRef AS TransactionRef
+        FROM dbo.vw_ProjectPaymentSummary v
+        WHERE v.AssignmentID = @AssignmentID;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRAN;
+        THROW;
+    END CATCH
+END;
+GO
