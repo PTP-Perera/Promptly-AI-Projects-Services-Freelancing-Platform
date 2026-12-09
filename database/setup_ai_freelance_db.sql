@@ -442,3 +442,430 @@ CREATE TABLE dbo.ProjectStatusHistory
     CONSTRAINT FK_History_Project FOREIGN KEY (ProjectID) REFERENCES dbo.Project(ProjectID) ON DELETE CASCADE
 );
 GO
+
+/* ============================================================================
+   SECTION 3 - USER-DEFINED FUNCTIONS
+   ============================================================================ */
+
+-- ---------------------------------------------------------------------------
+-- UDF 1: fn_HashPassword (scalar)
+-- Produces a salted SHA2_256 hash so plain-text passwords are never stored.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER FUNCTION dbo.fn_HashPassword
+(
+    @Password NVARCHAR(128),
+    @Salt     NVARCHAR(36)
+)
+RETURNS VARBINARY(32)
+AS
+BEGIN
+    RETURN HASHBYTES('SHA2_256', CONCAT(@Salt, N'|', @Password));
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- UDF 2: fn_CalculatePlatformFee (scalar)
+-- Tiered commission read from PlatformSetting so admins can change rates
+-- without code changes:
+--   * standard rate (default 10%) for payments below the threshold
+--   * discounted rate (default 7%) for payments >= threshold (default 5000)
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER FUNCTION dbo.fn_CalculatePlatformFee
+(
+    @Amount DECIMAL(12,2)
+)
+RETURNS DECIMAL(12,2)
+AS
+BEGIN
+    IF @Amount IS NULL OR @Amount <= 0
+        RETURN 0;
+
+    DECLARE @StandardPct  DECIMAL(5,2)  = ISNULL((SELECT TRY_CAST(SettingValue AS DECIMAL(5,2))  FROM dbo.PlatformSetting WHERE SettingKey = N'PLATFORM_FEE_PERCENT'), 10);
+    DECLARE @DiscountPct  DECIMAL(5,2)  = ISNULL((SELECT TRY_CAST(SettingValue AS DECIMAL(5,2))  FROM dbo.PlatformSetting WHERE SettingKey = N'DISCOUNT_FEE_PERCENT'), 7);
+    DECLARE @Threshold    DECIMAL(12,2) = ISNULL((SELECT TRY_CAST(SettingValue AS DECIMAL(12,2)) FROM dbo.PlatformSetting WHERE SettingKey = N'DISCOUNT_THRESHOLD'), 5000);
+
+    RETURN CAST(ROUND(@Amount * (CASE WHEN @Amount >= @Threshold THEN @DiscountPct ELSE @StandardPct END) / 100.0, 2) AS DECIMAL(12,2));
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- UDF 3: fn_GetFreelancerAvgRating (scalar)
+-- Average rating a freelancer received from clients (0 when no reviews yet).
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER FUNCTION dbo.fn_GetFreelancerAvgRating
+(
+    @FreelancerID INT
+)
+RETURNS DECIMAL(3,2)
+AS
+BEGIN
+    DECLARE @Avg DECIMAL(3,2);
+
+    SELECT @Avg = CAST(AVG(CAST(r.Rating AS DECIMAL(4,2))) AS DECIMAL(3,2))
+    FROM dbo.Review r
+    JOIN dbo.ProjectAssignment a ON a.AssignmentID = r.AssignmentID
+    JOIN dbo.Proposal p          ON p.ProposalID   = a.ProposalID
+    WHERE p.FreelancerID = @FreelancerID
+      AND r.ReviewerRole = N'Client';          -- only reviews written ABOUT the freelancer
+
+    RETURN ISNULL(@Avg, 0);
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- UDF 4: fn_GetClientAvgRating (scalar)
+-- Average rating a client received from freelancers.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER FUNCTION dbo.fn_GetClientAvgRating
+(
+    @ClientID INT
+)
+RETURNS DECIMAL(3,2)
+AS
+BEGIN
+    DECLARE @Avg DECIMAL(3,2);
+
+    SELECT @Avg = CAST(AVG(CAST(r.Rating AS DECIMAL(4,2))) AS DECIMAL(3,2))
+    FROM dbo.Review r
+    JOIN dbo.ProjectAssignment a ON a.AssignmentID = r.AssignmentID
+    JOIN dbo.Proposal p          ON p.ProposalID   = a.ProposalID
+    JOIN dbo.Project pj          ON pj.ProjectID   = p.ProjectID
+    WHERE pj.ClientID = @ClientID
+      AND r.ReviewerRole = N'Freelancer';
+
+    RETURN ISNULL(@Avg, 0);
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- UDF 5: fn_GetFreelancerSkillMatch (scalar)
+-- Percentage of a project's REQUIRED skills that a freelancer possesses.
+-- If a project has no "Required" skills, all its listed skills are used.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER FUNCTION dbo.fn_GetFreelancerSkillMatch
+(
+    @FreelancerID INT,
+    @ProjectID    INT
+)
+RETURNS DECIMAL(5,1)
+AS
+BEGIN
+    DECLARE @Total INT, @Matched INT;
+    DECLARE @HasRequired BIT = CASE WHEN EXISTS (SELECT 1 FROM dbo.ProjectSkill WHERE ProjectID = @ProjectID AND ImportanceLevel = N'Required') THEN 1 ELSE 0 END;
+
+    SELECT @Total   = COUNT(*),
+           @Matched = SUM(CASE WHEN fs.FreelancerID IS NOT NULL THEN 1 ELSE 0 END)
+    FROM dbo.ProjectSkill ps
+    LEFT JOIN dbo.FreelancerSkill fs ON fs.SkillID = ps.SkillID AND fs.FreelancerID = @FreelancerID
+    WHERE ps.ProjectID = @ProjectID
+      AND (@HasRequired = 0 OR ps.ImportanceLevel = N'Required');
+
+    IF ISNULL(@Total, 0) = 0
+        RETURN 100.0;      -- no skills specified => everyone is a match
+
+    RETURN CAST(100.0 * @Matched / @Total AS DECIMAL(5,1));
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- UDF 6: fn_GetProjectFinancials (inline table-valued)
+-- Full money picture of a project: agreed total, paid, outstanding,
+-- platform fees earned and freelancer net earnings.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER FUNCTION dbo.fn_GetProjectFinancials
+(
+    @ProjectID INT
+)
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT  pj.ProjectID,
+            pj.Title,
+            pj.BudgetMin,
+            pj.BudgetMax,
+            a.AssignmentID,
+            ISNULL(a.AgreedAmount, 0)                                                         AS AgreedAmount,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.Amount END), 0)      AS TotalPaid,
+            ISNULL(a.AgreedAmount, 0)
+              - ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.Amount END), 0)  AS OutstandingAmount,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.PlatformFee END), 0) AS PlatformFees,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.FreelancerPayout END), 0) AS FreelancerNetEarnings,
+            ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Pending' THEN py.Amount END), 0)        AS PendingAmount,
+            COUNT(py.PaymentID)                                                               AS PaymentCount
+    FROM dbo.Project pj
+    LEFT JOIN dbo.Proposal p           ON p.ProjectID = pj.ProjectID
+    LEFT JOIN dbo.ProjectAssignment a  ON a.ProposalID = p.ProposalID AND a.AssignmentStatus <> N'Terminated'
+    LEFT JOIN dbo.Payment py           ON py.AssignmentID = a.AssignmentID
+    WHERE pj.ProjectID = @ProjectID
+      AND (a.AssignmentID IS NOT NULL OR NOT EXISTS (SELECT 1 FROM dbo.Proposal p2
+                                                     JOIN dbo.ProjectAssignment a2 ON a2.ProposalID = p2.ProposalID
+                                                     WHERE p2.ProjectID = pj.ProjectID AND a2.AssignmentStatus <> N'Terminated'))
+    GROUP BY pj.ProjectID, pj.Title, pj.BudgetMin, pj.BudgetMax, a.AssignmentID, a.AgreedAmount
+);
+GO
+
+/* ============================================================================
+   SECTION 4 - TRIGGERS
+   All triggers are set-based (safe for multi-row INSERT/UPDATE statements).
+   THROW inside a trigger rolls back the whole transaction, so invalid
+   business operations never leave partial data behind.
+   ============================================================================ */
+
+-- ---------------------------------------------------------------------------
+-- TRIGGER 1: trg_Assignment_AfterInsert
+-- When a freelancer is assigned to a project:
+--   * validates the business rules (project Open, proposal still pending,
+--     freelancer account active, one assignment per project)
+--   * marks the chosen proposal Accepted and auto-rejects competing ones
+--   * moves the project to 'In Progress'
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER TRIGGER dbo.trg_Assignment_AfterInsert
+ON dbo.ProjectAssignment
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM inserted) RETURN;
+
+    -- Edge case 1: two assignments for the same project in one statement.
+    IF EXISTS (SELECT p.ProjectID
+               FROM inserted i JOIN dbo.Proposal p ON p.ProposalID = i.ProposalID
+               GROUP BY p.ProjectID HAVING COUNT(*) > 1)
+        THROW 50010, N'Only one freelancer can be assigned to a project at a time.', 1;
+
+    -- Edge case 2: project already assigned / completed / cancelled / on hold.
+    IF EXISTS (SELECT 1
+               FROM inserted i
+               JOIN dbo.Proposal p ON p.ProposalID = i.ProposalID
+               JOIN dbo.Project pj ON pj.ProjectID = p.ProjectID
+               WHERE pj.ProjectStatus <> N'Open')
+        THROW 50011, N'A freelancer can only be assigned to a project whose status is Open.', 1;
+
+    -- Edge case 3: proposal was withdrawn / rejected / already accepted.
+    IF EXISTS (SELECT 1
+               FROM inserted i JOIN dbo.Proposal p ON p.ProposalID = i.ProposalID
+               WHERE p.ProposalStatus NOT IN (N'Pending', N'Shortlisted'))
+        THROW 50012, N'Only Pending or Shortlisted proposals can be accepted.', 1;
+
+    -- Edge case 4: freelancer account suspended / deactivated.
+    IF EXISTS (SELECT 1
+               FROM inserted i
+               JOIN dbo.Proposal p     ON p.ProposalID = i.ProposalID
+               JOIN dbo.Freelancer f   ON f.FreelancerID = p.FreelancerID
+               JOIN dbo.PlatformUser u ON u.UserID = f.UserID
+               WHERE u.AccountStatus <> N'Active')
+        THROW 50013, N'The selected freelancer account is not active.', 1;
+
+    -- Accept the chosen proposal.
+    UPDATE p
+    SET    ProposalStatus = N'Accepted'
+    FROM   dbo.Proposal p
+    JOIN   inserted i ON i.ProposalID = p.ProposalID;
+
+    -- Reject all other open proposals for the same project(s).
+    UPDATE p
+    SET    ProposalStatus = N'Rejected'
+    FROM   dbo.Proposal p
+    WHERE  p.ProposalStatus IN (N'Pending', N'Shortlisted')
+      AND  p.ProjectID IN (SELECT pp.ProjectID FROM inserted i JOIN dbo.Proposal pp ON pp.ProposalID = i.ProposalID);
+
+    -- Pass a human readable note to the audit trigger on Project.
+    EXEC sys.sp_set_session_context @key = N'StatusNote', @value = N'Freelancer assigned - project moved to In Progress';
+
+    UPDATE pj
+    SET    ProjectStatus = N'In Progress'
+    FROM   dbo.Project pj
+    JOIN   dbo.Proposal p ON p.ProjectID = pj.ProjectID
+    JOIN   inserted i     ON i.ProposalID = p.ProposalID;
+
+    EXEC sys.sp_set_session_context @key = N'StatusNote', @value = NULL;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- TRIGGER 2: trg_Assignment_AfterUpdate
+-- Keeps the project status in sync with the assignment lifecycle:
+--   Active -> Completed  : project becomes 'Completed' (dates stamped)
+--   Active -> Terminated : project is re-opened ('Open') for new proposals
+-- Completed / Terminated are final states and cannot be changed again.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER TRIGGER dbo.trg_Assignment_AfterUpdate
+ON dbo.ProjectAssignment
+AFTER UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT UPDATE(AssignmentStatus) RETURN;
+
+    IF EXISTS (SELECT 1 FROM inserted i JOIN deleted d ON d.AssignmentID = i.AssignmentID
+               WHERE d.AssignmentStatus IN (N'Completed', N'Terminated')
+                 AND i.AssignmentStatus <> d.AssignmentStatus)
+        THROW 50014, N'Completed or terminated assignments cannot change status.', 1;
+
+    -- Stamp completion details on the assignment itself.
+    UPDATE a
+    SET    CompletedDate   = ISNULL(a.CompletedDate, CAST(SYSDATETIME() AS DATE)),
+           ProgressPercent = 100
+    FROM   dbo.ProjectAssignment a
+    JOIN   inserted i ON i.AssignmentID = a.AssignmentID
+    JOIN   deleted d  ON d.AssignmentID = i.AssignmentID
+    WHERE  i.AssignmentStatus = N'Completed' AND d.AssignmentStatus <> N'Completed';
+
+    -- Completed -> project completed.
+    IF EXISTS (SELECT 1 FROM inserted i JOIN deleted d ON d.AssignmentID = i.AssignmentID
+               WHERE i.AssignmentStatus = N'Completed' AND d.AssignmentStatus <> N'Completed')
+    BEGIN
+        EXEC sys.sp_set_session_context @key = N'StatusNote', @value = N'Assignment completed - project closed';
+
+        UPDATE pj
+        SET    ProjectStatus = N'Completed',
+               CompletedAt   = CAST(a.CompletedDate AS DATETIME2(0))
+        FROM   dbo.Project pj
+        JOIN   dbo.Proposal p          ON p.ProjectID = pj.ProjectID
+        JOIN   dbo.ProjectAssignment a ON a.ProposalID = p.ProposalID
+        JOIN   inserted i              ON i.AssignmentID = a.AssignmentID
+        JOIN   deleted d               ON d.AssignmentID = i.AssignmentID
+        WHERE  i.AssignmentStatus = N'Completed' AND d.AssignmentStatus <> N'Completed';
+    END
+
+    -- Terminated -> project re-opened so the client can hire someone else.
+    IF EXISTS (SELECT 1 FROM inserted i JOIN deleted d ON d.AssignmentID = i.AssignmentID
+               WHERE i.AssignmentStatus = N'Terminated' AND d.AssignmentStatus <> N'Terminated')
+    BEGIN
+        EXEC sys.sp_set_session_context @key = N'StatusNote', @value = N'Assignment terminated - project re-opened';
+
+        UPDATE pj
+        SET    ProjectStatus = N'Open'
+        FROM   dbo.Project pj
+        JOIN   dbo.Proposal p ON p.ProjectID = pj.ProjectID
+        JOIN   inserted i     ON i.ProposalID = p.ProposalID
+        JOIN   deleted d      ON d.AssignmentID = i.AssignmentID
+        WHERE  i.AssignmentStatus = N'Terminated' AND d.AssignmentStatus <> N'Terminated'
+          AND  pj.ProjectStatus = N'In Progress';
+    END
+
+    EXEC sys.sp_set_session_context @key = N'StatusNote', @value = NULL;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- TRIGGER 3: trg_Payment_SyncAssignmentBalance
+-- Fires whenever a payment is recorded, changed (e.g. Pending -> Completed,
+-- Completed -> Refunded) or deleted:
+--   * snapshots the platform fee using fn_CalculatePlatformFee
+--   * blocks payments against terminated assignments
+--   * blocks over-payment beyond the agreed amount
+--   * recalculates AmountPaid (and therefore OutstandingAmount) and the
+--     Unpaid / Partially Paid / Fully Paid status of the assignment
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER TRIGGER dbo.trg_Payment_SyncAssignmentBalance
+ON dbo.Payment
+AFTER INSERT, UPDATE, DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
+
+    -- New payments are not allowed on terminated assignments.
+    IF EXISTS (SELECT 1
+               FROM inserted i
+               LEFT JOIN deleted d ON d.PaymentID = i.PaymentID
+               JOIN dbo.ProjectAssignment a ON a.AssignmentID = i.AssignmentID
+               WHERE d.PaymentID IS NULL AND a.AssignmentStatus = N'Terminated')
+        THROW 50030, N'Payments cannot be recorded against a terminated assignment.', 1;
+
+    -- Fee snapshot for new rows or when the amount is edited.
+    -- (Direct trigger recursion is OFF by default, so this UPDATE does not re-fire the trigger.)
+    UPDATE py
+    SET    PlatformFee = dbo.fn_CalculatePlatformFee(py.Amount)
+    FROM   dbo.Payment py
+    JOIN   inserted i     ON i.PaymentID = py.PaymentID
+    LEFT JOIN deleted d   ON d.PaymentID = i.PaymentID
+    WHERE  i.PlatformFee IS NULL OR (d.PaymentID IS NOT NULL AND d.Amount <> i.Amount);
+
+    -- Recalculate totals for every affected assignment (only Completed payments count).
+    DECLARE @Totals TABLE (AssignmentID INT PRIMARY KEY, Paid DECIMAL(12,2) NOT NULL);
+
+    INSERT INTO @Totals (AssignmentID, Paid)
+    SELECT af.AssignmentID,
+           ISNULL(SUM(CASE WHEN py.PaymentStatus = N'Completed' THEN py.Amount END), 0)
+    FROM  (SELECT AssignmentID FROM inserted UNION SELECT AssignmentID FROM deleted) af
+    LEFT JOIN dbo.Payment py ON py.AssignmentID = af.AssignmentID
+    GROUP BY af.AssignmentID;
+
+    IF EXISTS (SELECT 1 FROM @Totals t JOIN dbo.ProjectAssignment a ON a.AssignmentID = t.AssignmentID
+               WHERE t.Paid > a.AgreedAmount)
+        THROW 50031, N'Payment rejected: total paid would exceed the agreed project amount.', 1;
+
+    UPDATE a
+    SET    AmountPaid    = t.Paid,
+           PaymentStatus = CASE WHEN t.Paid = 0                THEN N'Unpaid'
+                                WHEN t.Paid >= a.AgreedAmount  THEN N'Fully Paid'
+                                ELSE N'Partially Paid' END
+    FROM   dbo.ProjectAssignment a
+    JOIN   @Totals t ON t.AssignmentID = a.AssignmentID;
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- TRIGGER 4: trg_Project_StatusAudit
+-- Project tracking / audit trail. Logs every status change into
+-- ProjectStatusHistory and enforces cancellation rules:
+--   * a project with an ACTIVE assignment cannot be cancelled
+--   * cancelling a project auto-rejects its pending proposals
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER TRIGGER dbo.trg_Project_StatusAudit
+ON dbo.Project
+AFTER INSERT, UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM inserted) RETURN;
+
+    IF EXISTS (SELECT 1
+               FROM inserted i
+               JOIN deleted d               ON d.ProjectID = i.ProjectID
+               JOIN dbo.Proposal p          ON p.ProjectID = i.ProjectID
+               JOIN dbo.ProjectAssignment a ON a.ProposalID = p.ProposalID
+               WHERE i.ProjectStatus = N'Cancelled' AND d.ProjectStatus <> N'Cancelled'
+                 AND a.AssignmentStatus = N'Active')
+        THROW 50020, N'Cannot cancel a project while a freelancer assignment is active. Terminate the assignment first.', 1;
+
+    INSERT INTO dbo.ProjectStatusHistory (ProjectID, OldStatus, NewStatus, ChangeNote)
+    SELECT i.ProjectID,
+           d.ProjectStatus,
+           i.ProjectStatus,
+           COALESCE(CAST(SESSION_CONTEXT(N'StatusNote') AS NVARCHAR(255)),
+                    CASE WHEN d.ProjectID IS NULL THEN N'Project posted' ELSE N'Status updated manually' END)
+    FROM inserted i
+    LEFT JOIN deleted d ON d.ProjectID = i.ProjectID
+    WHERE d.ProjectID IS NULL OR d.ProjectStatus <> i.ProjectStatus;
+
+    UPDATE pr
+    SET    ProposalStatus = N'Rejected'
+    FROM   dbo.Proposal pr
+    JOIN   inserted i     ON i.ProjectID = pr.ProjectID
+    LEFT JOIN deleted d   ON d.ProjectID = i.ProjectID
+    WHERE  i.ProjectStatus = N'Cancelled'
+      AND  ISNULL(d.ProjectStatus, N'') <> N'Cancelled'
+      AND  pr.ProposalStatus IN (N'Pending', N'Shortlisted');
+END;
+GO
+
+-- ---------------------------------------------------------------------------
+-- TRIGGER 5: trg_Review_ValidateAssignment
+-- Reviews may only be written once the work is completed.
+-- ---------------------------------------------------------------------------
+CREATE OR ALTER TRIGGER dbo.trg_Review_ValidateAssignment
+ON dbo.Review
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted i
+               JOIN dbo.ProjectAssignment a ON a.AssignmentID = i.AssignmentID
+               WHERE a.AssignmentStatus <> N'Completed')
+        THROW 50040, N'Reviews can only be submitted for completed assignments.', 1;
+END;
+GO
